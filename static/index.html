@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Passerelle Courses U</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <main class="shell">
+      <section id="welcomeView" class="welcome-view">
+        <div class="welcome-copy">
+          <p id="connectionLabel" class="connection">Connexion...</p>
+          <h1>On cuisine quoi ?</h1>
+        </div>
+
+        <form id="promptForm" class="prompt-form">
+          <textarea
+            id="promptInput"
+            rows="4"
+            spellcheck="true"
+            placeholder="Diner vegetarien pour 4, rapide, avec quelque chose de frais"
+          ></textarea>
+          <button id="promptStartBtn" class="primary" type="submit">Creer la liste</button>
+        </form>
+
+        <section id="ingredientReview" class="ingredient-review" hidden>
+          <div id="ingredientList" class="ingredient-list"></div>
+          <button id="confirmIngredientsBtn" class="primary" type="button">Lancer Courses U</button>
+        </section>
+
+        <details class="debug-panel">
+          <summary>JSON technique</summary>
+          <div class="debug-body">
+            <textarea id="ingredientsInput" spellcheck="false"></textarea>
+            <button id="startBtn" type="button">Demarrer avec le JSON</button>
+          </div>
+        </details>
+
+        <p id="welcomeErrorBox" class="error" hidden></p>
+      </section>
+
+      <header id="brandHeader" class="brand-header" aria-label="Courses U" hidden>
+        <div class="brand-mark">Courses U</div>
+      </header>
+
+      <section id="shopView" class="shop-view" hidden>
+        <section class="shop-top" aria-label="Navigation de la liste">
+          <div class="run-context">
+            <span id="recipeTitle" class="recipe-title"></span>
+            <h2 class="ingredient-heading">
+              <span id="currentName">En attente</span>
+              <span id="targetQty">-</span>
+            </h2>
+          </div>
+
+          <div class="top-actions">
+            <button id="backBtn" class="quiet" type="button">Retour</button>
+            <button id="skipBtn" class="quiet" type="button">Passer</button>
+            <button id="retryBtn" class="icon-button" type="button" aria-label="Relancer la recherche" title="Relancer la recherche">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M20 12a8 8 0 0 1-13.66 5.66M4 12A8 8 0 0 1 17.66 6.34M18 3v4h-4M6 21v-4h4" />
+              </svg>
+            </button>
+          </div>
+
+        </section>
+
+        <p id="errorBox" class="error inline-error" hidden></p>
+
+        <section class="product-stage" aria-label="Choix des produits">
+          <button id="prevPageBtn" class="page-arrow left" type="button" aria-label="Produits precedents">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 18-6-6 6-6" /></svg>
+          </button>
+          <section id="products" class="products"></section>
+          <div class="filter-row" aria-label="Filtres de recherche">
+            <button id="mostRelevantBtn" data-sort="relevance" type="button">Pertinence</button>
+            <button id="priceBtn" data-sort="price" type="button">Prix</button>
+            <button id="weightBtn" data-sort="weight" type="button">Poids</button>
+            <button id="uOnlyBtn" type="button">Produits U</button>
+          </div>
+          <button id="nextPageBtn" class="page-arrow right" type="button" aria-label="Produits suivants">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6" /></svg>
+          </button>
+        </section>
+
+        <section id="completeView" class="complete-view" hidden>
+          <div class="complete-mark" aria-hidden="true"></div>
+          <h2>Panier termine</h2>
+          <p id="recipeSummary"></p>
+          <button id="newRunBtn" class="primary" type="button">Nouvelle liste</button>
+        </section>
+      </section>
+    </main>
+
+    <script src="/app.js"></script>
+  </body>
+</html>

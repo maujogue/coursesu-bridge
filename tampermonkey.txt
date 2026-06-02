@@ -1,0 +1,733 @@
+// ==UserScript==
+// @name         Courses U Local Bridge
+// @namespace    local.coursesu.bridge
+// @version      0.4.0
+// @description  Extract Courses U product cards and control add-to-cart from a local app.
+// @match        https://www.coursesu.com/*
+// @grant        none
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+(() => {
+    "use strict";
+
+    if (window.top !== window.self) return;
+
+    const WS_URL = "ws://127.0.0.1:3790";
+    const CONTEXT_STORAGE_KEY = "coursesuBridgeContext";
+
+    const SELECTORS = {
+        productList: "#search-result-items",
+        productCard: "#search-result-items > li[data-product-id]",
+        productTile: ".product-tile",
+        productLink: "a.product-tile-link[href]",
+        productName: ".product-name .name-link",
+        price: "[data-sup-product-price]",
+        unitPrice: ".unit-info",
+        image: "img.primary-image, img[data-image-source], picture img",
+        bag: "[data-bag][data-pid]",
+        quantityInput: "input[name='Quantity']",
+        increase: "[data-product-button-inc], [data-quantity='increase']",
+        decrease: "[data-quantity='decrease']",
+    };
+
+    let socket = null;
+    let reconnectTimer = null;
+    let mutationDebounceTimer = null;
+    let lastUrl = location.href;
+    let activeContext = loadContext();
+    let lastProductsSignature = "";
+
+    function loadContext() {
+        try {
+            const raw = window.sessionStorage.getItem(CONTEXT_STORAGE_KEY);
+            return raw ? JSON.parse(raw) : {};
+        } catch {
+            return {};
+        }
+    }
+
+    function saveContext(context) {
+        activeContext = {
+            ...activeContext,
+            ...context,
+        };
+
+        try {
+            window.sessionStorage.setItem(CONTEXT_STORAGE_KEY, JSON.stringify(activeContext));
+        } catch {
+            // Session storage may be unavailable in hardened browser modes.
+        }
+    }
+
+    function contextFromCommand(message) {
+        return {
+            runId: message.runId,
+            ingredientIndex: message.ingredientIndex,
+            query: message.query,
+            expectedUrl: message.expectedUrl,
+        };
+    }
+
+    function currentSearchQuery() {
+        return new URLSearchParams(location.search).get("q") || "";
+    }
+
+    function urlsMatch(left, right) {
+        if (!left || !right) return false;
+        return left.replace(/\/$/, "") === right.replace(/\/$/, "");
+    }
+
+    function connect() {
+        clearTimeout(reconnectTimer);
+
+        socket = new WebSocket(WS_URL);
+
+        socket.addEventListener("open", () => {
+            console.log("[Courses U Bridge] Connected to local server");
+
+            send({
+                type: "READY",
+                url: location.href,
+                title: document.title,
+            });
+
+            setTimeout(sendProducts, 800);
+        });
+
+        socket.addEventListener("message", event => {
+            let message;
+
+            try {
+                message = JSON.parse(event.data);
+            } catch {
+                console.warn("[Courses U Bridge] Invalid message", event.data);
+                return;
+            }
+
+            handleCommand(message);
+        });
+
+        socket.addEventListener("close", () => {
+            console.log("[Courses U Bridge] Disconnected. Reconnecting...");
+            reconnectTimer = setTimeout(connect, 1000);
+        });
+
+        socket.addEventListener("error", error => {
+            console.warn("[Courses U Bridge] WebSocket error", error);
+        });
+    }
+
+    function handleCommand(message) {
+        if (message.type === "GET_PRODUCTS") {
+            saveContext(contextFromCommand(message));
+            sendProducts({ force: true });
+            return;
+        }
+
+        if (message.type === "HIGHLIGHT_PRODUCTS") {
+            saveContext(contextFromCommand(message));
+            highlightProducts();
+            return;
+        }
+
+        if (message.type === "CLICK_ADD_TO_CART") {
+            saveContext(contextFromCommand(message));
+            clickAddToCart(message.rank, message.quantity || 1);
+            return;
+        }
+
+        if (message.type === "SET_QUANTITY") {
+            setQuantity(message.rank, message.quantity);
+            return;
+        }
+
+        if (message.type === "INCREASE_QUANTITY") {
+            increaseQuantity(message.rank, message.times || 1);
+            return;
+        }
+
+        if (message.type === "DECREASE_QUANTITY") {
+            decreaseQuantity(message.rank, message.times || 1);
+            return;
+        }
+
+        if (message.type === "NAVIGATE") {
+            saveContext(contextFromCommand(message));
+            if (urlsMatch(location.href, message.url)) {
+                setTimeout(sendProducts, 300);
+                return;
+            }
+            location.href = message.url;
+            return;
+        }
+
+        if (message.type === "DEBUG_PRODUCTS") {
+            console.log("[Courses U Bridge] Products", getProducts());
+            return;
+        }
+    }
+
+    function send(payload) {
+        if (!socket || socket.readyState !== WebSocket.OPEN) return;
+
+        socket.send(JSON.stringify({
+            ...activeContext,
+            ...payload,
+            query: activeContext.query || currentSearchQuery(),
+            pageUrl: location.href,
+            sentAt: new Date().toISOString(),
+        }));
+    }
+
+    function decodeHtmlEntities(value) {
+        if (!value) return value;
+
+        const textarea = document.createElement("textarea");
+        textarea.innerHTML = value;
+
+        return textarea.value;
+    }
+
+    function parseTcProductTile(card) {
+        const raw = card.getAttribute("data-tc-product-tile");
+
+        if (!raw) return null;
+
+        try {
+            return JSON.parse(decodeHtmlEntities(raw));
+        } catch (error) {
+            console.warn("[Courses U Bridge] Could not parse data-tc-product-tile", error, raw);
+            return null;
+        }
+    }
+
+    function normalizeImageUrl(url) {
+        if (!url) return null;
+
+        const clean = decodeHtmlEntities(url).trim();
+
+        if (!clean) return null;
+
+        // Some src attributes incorrectly contain a srcset-like value:
+        // "url?sw=172... 1x, url?sw=344... 2x"
+        return clean.split(/\s+\d+x,\s*/)[0].split(" 1x")[0].trim();
+    }
+
+    function getCandidateCards() {
+        return Array.from(document.querySelectorAll(SELECTORS.productCard))
+            .filter(card => {
+                const rect = card.getBoundingClientRect();
+                const productId = card.getAttribute("data-product-id");
+                const tileData = card.getAttribute("data-tc-product-tile");
+                const hasBag = Boolean(card.querySelector(SELECTORS.bag));
+                const hasName = Boolean(card.querySelector(SELECTORS.productName));
+                const hasPrice = Boolean(card.querySelector(SELECTORS.price));
+
+                const inUsefulRange =
+                    rect.width > 120
+                    && rect.height > 120
+                    && rect.bottom > 0
+                    && rect.right > 0
+                    && rect.top < window.innerHeight * 3;
+
+                return inUsefulRange && Boolean(productId) && Boolean(tileData) && hasBag && hasName && hasPrice;
+            })
+            .sort((a, b) => {
+                const ar = a.getBoundingClientRect();
+                const br = b.getBoundingClientRect();
+
+                if (Math.abs(ar.top - br.top) > 20) {
+                    return ar.top - br.top;
+                }
+
+                return ar.left - br.left;
+            })
+            .slice(0, 10);
+    }
+
+    function getProducts() {
+        return getCandidateCards().map(extractProduct);
+    }
+
+    function extractProduct(card, index) {
+        const productTile = parseTcProductTile(card);
+
+        const productId =
+            card.getAttribute("data-product-id")
+            || productTile?.id
+            || null;
+
+        const tileIndex = card.getAttribute("data-tile");
+        const pageNumber = card.getAttribute("data-page-number");
+
+        const nameElement = card.querySelector(SELECTORS.productName);
+        const linkElement = card.querySelector(SELECTORS.productLink);
+        const priceElement = card.querySelector(SELECTORS.price);
+        const unitPriceElement = card.querySelector(SELECTORS.unitPrice);
+        const imageElement = card.querySelector(SELECTORS.image);
+        const quantityInput = card.querySelector(SELECTORS.quantityInput);
+
+        const title =
+            decodeHtmlEntities(productTile?.name)
+            || nameElement?.textContent?.trim()
+            || linkElement?.getAttribute("aria-label")?.replace(/^Voir la fiche produit\s+/i, "").trim()
+            || null;
+
+        const href = linkElement
+            ? new URL(linkElement.getAttribute("href"), location.origin).href
+            : null;
+
+        const imageUrl =
+            normalizeImageUrl(productTile?.product_url_picture)
+            || normalizeImageUrl(imageElement?.currentSrc)
+            || normalizeImageUrl(imageElement?.src)
+            || null;
+
+        const price =
+            priceElement?.textContent?.trim()
+            || (productTile?.price ? `${String(productTile.price).replace(".", ",")} €` : null);
+
+        const priceValue =
+            Number(priceElement?.getAttribute("data-item-price"))
+            || Number(productTile?.price)
+            || null;
+
+        const unitPrice = unitPriceElement?.textContent?.replace(/\s+/g, " ").trim() || null;
+
+        const quantityInCart = quantityInput ? Number(quantityInput.value || 0) : null;
+        const maxQuantity = quantityInput ? Number(quantityInput.getAttribute("data-max-quantity") || 0) : null;
+
+        return {
+            rank: index + 1,
+            tileIndex,
+            pageNumber,
+            productId,
+            ean: productTile?.EAN || card.querySelector(SELECTORS.productTile)?.getAttribute("data-item-ean") || null,
+            title,
+            brand: decodeHtmlEntities(productTile?.brand) || null,
+            price,
+            priceValue,
+            unitPrice,
+            quantityInCart,
+            maxQuantity,
+            imageUrl,
+            href,
+            categories: {
+                cat1: decodeHtmlEntities(productTile?.product_cat1) || null,
+                cat2: decodeHtmlEntities(productTile?.product_cat2) || null,
+                cat3: decodeHtmlEntities(productTile?.product_cat3) || null,
+            },
+            promotion: productTile?.promotion || null,
+            rating: productTile?.notation || null,
+        };
+    }
+
+    function sendProducts({ force = false } = {}) {
+        const products = getProducts();
+        const signature = JSON.stringify(products.map(product => ({
+            rank: product.rank,
+            productId: product.productId,
+            title: product.title,
+            brand: product.brand,
+            price: product.price,
+            unitPrice: product.unitPrice,
+            imageUrl: product.imageUrl,
+        })));
+
+        if (!force && signature === lastProductsSignature) {
+            return;
+        }
+
+        lastProductsSignature = signature;
+
+        send({
+            type: "PRODUCTS",
+            products,
+        });
+
+        console.log("[Courses U Bridge] Sent products", products);
+    }
+
+    function getCardByRank(rank) {
+        const cards = getCandidateCards();
+        return cards[rank - 1] || null;
+    }
+
+    function getCardProductInfo(card) {
+        const cards = getCandidateCards();
+        const rank = cards.indexOf(card) + 1;
+
+        return extractProduct(card, Math.max(rank - 1, 0));
+    }
+
+    function clickElementLikeUser(element) {
+        if (!element) return false;
+
+        element.scrollIntoView({
+            behavior: "smooth",
+            block: "center",
+            inline: "center",
+        });
+
+        element.dispatchEvent(new MouseEvent("mouseover", {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+        }));
+
+        element.dispatchEvent(new MouseEvent("mousedown", {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+        }));
+
+        element.dispatchEvent(new MouseEvent("mouseup", {
+            bubbles: true,
+            cancelable: true,
+            view: window,
+        }));
+
+        element.click();
+
+        return true;
+    }
+
+    async function sleep(ms) {
+        return new Promise(resolve => setTimeout(resolve, ms));
+    }
+
+    async function clickAddToCart(rank, quantity = 1) {
+        const card = getCardByRank(rank);
+
+        if (!card) {
+            send({
+                type: "ERROR",
+                error: `No product card found at rank ${rank}`,
+            });
+            return;
+        }
+
+        const bag = card.querySelector(SELECTORS.bag);
+        const inc = card.querySelector(SELECTORS.increase);
+        const quantityInput = card.querySelector(SELECTORS.quantityInput);
+
+        if (!bag) {
+            send({
+                type: "ERROR",
+                error: `No bag element found for product rank ${rank}`,
+                product: getCardProductInfo(card),
+            });
+            return;
+        }
+
+        const beforeQuantity = quantityInput ? Number(quantityInput.value || 0) : null;
+
+        // First click on the bag usually adds one item or expands quantity controls.
+        clickElementLikeUser(bag);
+
+        await sleep(450);
+
+        // If requested quantity > 1, click increment enough times.
+        // After first bag click, quantity should usually be 1.
+        const currentQuantity = quantityInput ? Number(quantityInput.value || 0) : 1;
+        const targetQuantity = Math.max(1, Number(quantity || 1));
+        const remainingClicks = Math.max(0, targetQuantity - currentQuantity);
+
+        for (let i = 0; i < remainingClicks; i++) {
+            const liveInc = card.querySelector(SELECTORS.increase);
+
+            if (!liveInc) break;
+
+            clickElementLikeUser(liveInc);
+            await sleep(250);
+        }
+
+        await sleep(700);
+
+        const afterQuantity = quantityInput ? Number(quantityInput.value || 0) : null;
+
+        send({
+            type: "CLICKED_ADD_TO_CART",
+            rank,
+            requestedQuantity: quantity,
+            beforeQuantity,
+            afterQuantity,
+            product: getCardProductInfo(card),
+        });
+
+        sendProducts();
+    }
+
+    async function increaseQuantity(rank, times = 1) {
+        const card = getCardByRank(rank);
+
+        if (!card) {
+            send({
+                type: "ERROR",
+                error: `No product card found at rank ${rank}`,
+            });
+            return;
+        }
+
+        for (let i = 0; i < Number(times || 1); i++) {
+            const inc = card.querySelector(SELECTORS.increase);
+
+            if (!inc) {
+                send({
+                    type: "ERROR",
+                    error: `No increase control found for product rank ${rank}`,
+                    product: getCardProductInfo(card),
+                });
+                return;
+            }
+
+            clickElementLikeUser(inc);
+            await sleep(250);
+        }
+
+        await sleep(500);
+
+        send({
+            type: "INCREASED_QUANTITY",
+            rank,
+            times,
+            product: getCardProductInfo(card),
+        });
+
+        sendProducts();
+    }
+
+    async function decreaseQuantity(rank, times = 1) {
+        const card = getCardByRank(rank);
+
+        if (!card) {
+            send({
+                type: "ERROR",
+                error: `No product card found at rank ${rank}`,
+            });
+            return;
+        }
+
+        for (let i = 0; i < Number(times || 1); i++) {
+            const dec = card.querySelector(SELECTORS.decrease);
+
+            if (!dec) {
+                send({
+                    type: "ERROR",
+                    error: `No decrease control found for product rank ${rank}`,
+                    product: getCardProductInfo(card),
+                });
+                return;
+            }
+
+            clickElementLikeUser(dec);
+            await sleep(250);
+        }
+
+        await sleep(500);
+
+        send({
+            type: "DECREASED_QUANTITY",
+            rank,
+            times,
+            product: getCardProductInfo(card),
+        });
+
+        sendProducts();
+    }
+
+    async function setQuantity(rank, targetQuantity) {
+        const card = getCardByRank(rank);
+
+        if (!card) {
+            send({
+                type: "ERROR",
+                error: `No product card found at rank ${rank}`,
+            });
+            return;
+        }
+
+        const quantityInput = card.querySelector(SELECTORS.quantityInput);
+
+        if (!quantityInput) {
+            send({
+                type: "ERROR",
+                error: `No quantity input found for product rank ${rank}`,
+                product: getCardProductInfo(card),
+            });
+            return;
+        }
+
+        const target = Math.max(0, Number(targetQuantity || 0));
+        let current = Number(quantityInput.value || 0);
+
+        if (current === 0 && target > 0) {
+            await clickAddToCart(rank, 1);
+            await sleep(500);
+            current = Number(quantityInput.value || 0);
+        }
+
+        while (current < target) {
+            await increaseQuantity(rank, 1);
+            await sleep(200);
+            current = Number(quantityInput.value || 0);
+        }
+
+        while (current > target) {
+            await decreaseQuantity(rank, 1);
+            await sleep(200);
+            current = Number(quantityInput.value || 0);
+        }
+
+        send({
+            type: "SET_QUANTITY_DONE",
+            rank,
+            targetQuantity: target,
+            product: getCardProductInfo(card),
+        });
+
+        sendProducts();
+    }
+
+    function highlightProducts() {
+        const cards = getCandidateCards();
+
+        cards.forEach((card, index) => {
+            card.style.outline = "3px solid #008c8c";
+            card.style.outlineOffset = "2px";
+            card.style.position = "relative";
+
+            const existing = card.querySelector("[data-coursesu-bridge-rank]");
+            if (existing) existing.remove();
+
+            const product = extractProduct(card, index);
+
+            const badge = document.createElement("div");
+            badge.dataset.coursesuBridgeRank = "true";
+            badge.textContent = String(index + 1);
+            badge.title = product.title || `Product ${index + 1}`;
+
+            Object.assign(badge.style, {
+                position: "absolute",
+                top: "8px",
+                left: "8px",
+                zIndex: "999999",
+                background: "#008c8c",
+                color: "white",
+                width: "34px",
+                height: "34px",
+                borderRadius: "999px",
+                display: "grid",
+                placeItems: "center",
+                fontWeight: "800",
+                fontSize: "16px",
+                fontFamily: "system-ui, -apple-system, BlinkMacSystemFont, sans-serif",
+                boxShadow: "0 6px 20px rgba(0,0,0,0.25)",
+                pointerEvents: "none",
+            });
+
+            card.appendChild(badge);
+        });
+
+        send({
+            type: "HIGHLIGHTED_PRODUCTS",
+            count: cards.length,
+        });
+
+        console.log(`[Courses U Bridge] Highlighted ${cards.length} products`);
+    }
+
+    function setupMutationObserver() {
+        const observer = new MutationObserver(() => {
+            clearTimeout(mutationDebounceTimer);
+
+            mutationDebounceTimer = setTimeout(() => {
+                const urlChanged = lastUrl !== location.href;
+                lastUrl = location.href;
+
+                if (document.querySelector(SELECTORS.productCard)) {
+                    sendProducts();
+
+                    if (urlChanged) {
+                        send({
+                            type: "URL_CHANGED",
+                            url: location.href,
+                        });
+                    }
+                }
+            }, 800);
+        });
+
+        observer.observe(document.documentElement, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: [
+                "value",
+                "data-attr-quantity",
+                "class",
+            ],
+        });
+    }
+
+    function setupKeyboardShortcuts() {
+        window.addEventListener("keydown", event => {
+            if (isTypingTarget(event.target)) return;
+
+            if (event.key === "h") {
+                event.preventDefault();
+                highlightProducts();
+                return;
+            }
+
+            if (event.key === "p") {
+                event.preventDefault();
+                sendProducts();
+                return;
+            }
+
+            if (/^[1-9]$/.test(event.key)) {
+                event.preventDefault();
+                clickAddToCart(Number(event.key), 1);
+                return;
+            }
+        });
+    }
+
+    function isTypingTarget(target) {
+        if (!target) return false;
+
+        return (
+            target instanceof HTMLInputElement
+            || target instanceof HTMLTextAreaElement
+            || target instanceof HTMLSelectElement
+            || target.isContentEditable
+        );
+    }
+
+    function installDebugHelpers() {
+        window.__coursesuBridge = {
+            SELECTORS,
+            getCandidateCards,
+            getProducts,
+            extractProduct,
+            sendProducts,
+            highlightProducts,
+            clickAddToCart,
+            increaseQuantity,
+            decreaseQuantity,
+            setQuantity,
+            parseTcProductTile,
+            normalizeImageUrl,
+        };
+
+        console.log("[Courses U Bridge] Debug helpers installed at window.__coursesuBridge");
+    }
+
+    installDebugHelpers();
+    connect();
+    setupMutationObserver();
+    setupKeyboardShortcuts();
+})();
